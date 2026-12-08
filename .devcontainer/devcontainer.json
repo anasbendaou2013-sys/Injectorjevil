@@ -1,0 +1,6 @@
+{
+  "name": "Injector",
+  "image": "mcr.microsoft.com/devcontainers/universal:2",
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y openjdk-17-jdk && pip install flask",
+  "postStartCommand": "python website.py"
+}
