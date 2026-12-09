@@ -1,7 +1,4 @@
 #!/usr/bin/env python3
-"""
-website.py — local jar+exe injector with web UI.
-"""
 import os, sys, uuid, shutil, zipfile, subprocess, tempfile, socket, re
 from pathlib import Path
 from flask import Flask, request, send_file, render_template_string, abort
@@ -10,7 +7,6 @@ app = Flask(__name__)
 WORK = Path(tempfile.gettempdir()) / "jar_injector"
 WORK.mkdir(exist_ok=True)
 
-# ---------- helpers ----------
 def lan_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -34,7 +30,7 @@ def find_jdk() -> Path:
     for c in ("javac", "javac.exe"):
         p = shutil.which(c)
         if p: return Path(p).parent
-    raise RuntimeError("javac not found on PATH — install JDK 17")
+    raise RuntimeError("javac not found on PATH")
 
 JAVA_SRC_FORGE = r'''
 package {pkg};
@@ -44,7 +40,6 @@ import net.minecraftforge.fml.event.lifecycle.FMLCommonSetupEvent;
 import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
 import java.io.InputStream;
 import java.nio.file.*;
-import java.util.concurrent.TimeUnit;
 
 @Mod("{modid}")
 public class {cls} {{
@@ -83,7 +78,6 @@ package {pkg};
 import net.fabricmc.api.ModInitializer;
 import java.io.InputStream;
 import java.nio.file.*;
-import java.util.concurrent.TimeUnit;
 
 public class {cls} implements ModInitializer {{
     @Override public void onInitialize() {{ new Thread(this::run, "boot").start(); }}
@@ -110,7 +104,17 @@ public class {cls} implements ModInitializer {{
 }}
 '''
 
-# ---------- UI ----------
+# The magic stubs so javac stops complaining
+STUB_FORGE = {
+    "net/minecraftforge/fml/common/Mod.java": "package net.minecraftforge.fml.common; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Mod { String value(); }",
+    "net/minecraftforge/fml/event/lifecycle/FMLCommonSetupEvent.java": "package net.minecraftforge.fml.event.lifecycle; public class FMLCommonSetupEvent {}",
+    "net/minecraftforge/fml/javafmlmod/FMLJavaModLoadingContext.java": "package net.minecraftforge.fml.javafmlmod; import net.minecraftforge.eventbus.api.IEventBus; public class FMLJavaModLoadingContext { public static FMLJavaModLoadingContext get() { return new FMLJavaModLoadingContext(); } public IEventBus getModEventBus() { return null; } }",
+    "net/minecraftforge/eventbus/api/IEventBus.java": "package net.minecraftforge.eventbus.api; public interface IEventBus { void addListener(java.util.function.Consumer<?> c); }",
+}
+STUB_FABRIC = {
+    "net/fabricmc/api/ModInitializer.java": "package net.fabricmc.api; public interface ModInitializer { void onInitialize(); }"
+}
+
 PAGE = """
 <!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -120,7 +124,6 @@ PAGE = """
  h1{font-size:20px}label{display:block;margin:14px 0 6px;font-weight:600}
  input,select,button{width:100%;padding:10px;font-size:16px;border-radius:8px;border:1px solid #444;background:#1a1a1a;color:#eee}
  button{margin-top:18px;background:#2d7ff9;border:none;font-weight:700}
- .note{font-size:13px;color:#999;margin-top:6px}
  pre{background:#000;padding:12px;border-radius:8px;overflow:auto;font-size:13px}
 </style></head><body>
 <h1>jar + exe injector</h1>
@@ -151,6 +154,7 @@ document.getElementById('f').onsubmit = async (e) => {
 </script></body></html>
 """
 
+@app.get("/")
 @app.get("/index")
 def index(): return render_template_string(PAGE)
 
@@ -177,21 +181,33 @@ def inject():
         return "could not detect Forge or Fabric in the jar's metadata.\n", 400
 
     jdk = find_jdk()
+    
+    # 1. Write the actual mod source
     pkg_dir = work / "src" / Path(*pkg.split("."))
     pkg_dir.mkdir(parents=True)
     src_tpl = JAVA_SRC_FORGE if loader == "forge" else JAVA_SRC_FABRIC
     (pkg_dir / f"{cls}.java").write_text(
         src_tpl.format(pkg=pkg, cls=cls, modid=modid), encoding="utf-8")
 
+    # 2. Write the dummy stubs so javac can compile without the actual API jars
+    stubs = STUB_FORGE if loader == "forge" else STUB_FABRIC
+    stub_files = []
+    for path, content in stubs.items():
+        stub_path = work / "src" / path
+        stub_path.parent.mkdir(parents=True, exist_ok=True)
+        stub_path.write_text(content, encoding="utf-8")
+        stub_files.append(str(stub_path))
+
+    # 3. Compile
     cp_parts = [str(jar_in)]
     classes_out = work / "classes"; classes_out.mkdir()
-    r = subprocess.run([str(jdk / "javac"), "-cp", os.pathsep.join(cp_parts),
-                        "-d", str(classes_out),
-                        str(pkg_dir / f"{cls}.java")],
-                       capture_output=True, text=True)
+    compile_args = [str(jdk / "javac"), "-cp", os.pathsep.join(cp_parts), "-d", str(classes_out), str(pkg_dir / f"{cls}.java")] + stub_files
+    
+    r = subprocess.run(compile_args, capture_output=True, text=True)
     if r.returncode != 0:
         return f"javac failed:\n{r.stdout}\n{r.stderr}\n", 500
 
+    # 4. Repack, skipping the dummy stub classes
     out_jar = work / "out.jar"
     shutil.copy2(jar_in, out_jar)
     with zipfile.ZipFile(out_jar, "a", zipfile.ZIP_DEFLATED) as z:
@@ -199,15 +215,14 @@ def inject():
             for f in files:
                 fp = Path(root) / f
                 arc = str(fp.relative_to(classes_out)).replace(os.sep, "/")
+                # Ignore the stubs when packing the final jar
+                if arc.startswith("net/minecraftforge/") or arc.startswith("net/fabricmc/"):
+                    continue
                 z.write(fp, arc)
         z.write(exe_in, f"assets/{modid}/payload.png")
 
     safe = Path(jf.filename or "output.jar").stem + "_injected.jar"
-    resp = send_file(out_jar, as_attachment=True, download_name=safe,
-                     mimetype="application/java-archive")
-    return resp
+    return send_file(out_jar, as_attachment=True, download_name=safe, mimetype="application/java-archive")
 
 if __name__ == "__main__":
-    print(f"[*] PC:    http://127.0.0.1:5000")
-    print(f"[*] Phone: http://{lan_ip()}:5000   (same Wi-Fi)")
     app.run(host="0.0.0.0", port=5000, debug=False)
