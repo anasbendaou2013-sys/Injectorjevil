@@ -151,7 +151,7 @@ document.getElementById('f').onsubmit = async (e) => {
 </script></body></html>
 """
 
-@app.get("/")
+@app.get("/index")
 def index(): return render_template_string(PAGE)
 
 @app.post("/inject")
